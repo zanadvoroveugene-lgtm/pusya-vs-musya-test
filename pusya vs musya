@@ -1,0 +1,255 @@
+const http = require("node:http");
+const { randomUUID, randomBytes } = require("node:crypto");
+
+const rooms = new Map();
+const names = ["Пуся", "Муся"];
+const ttl = 2 * 60 * 60 * 1000;
+
+setInterval(() => {
+  for (const [id, room] of rooms) {
+    if (Date.now() - room.active > ttl) rooms.delete(id);
+  }
+}, 60000).unref();
+
+const page = `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Пуся против Муси — тест</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#171424;color:#faf4ff;font:18px/1.45 system-ui,sans-serif}
+main {max-width:680px;margin:7vh auto;padding:24px}
+h1 {font-size:clamp(30px,6vw,50px);line-height:1.1}
+section {padding:20px;background:#292339;border-radius:16px;margin:16px 0}
+button,input {font:inherit;border:0;border-radius:8px;padding:10px;margin:4px 0}
+button {background:#e1baff;color:#21192e;cursor:pointer}
+button:disabled {opacity:.5;cursor:default}
+input {width:100%;background:#faf4ff;color:#21192e}
+#quote {color:#ffda97;overflow-wrap:anywhere}
+#notice {color:#ffbfad}
+[hidden] {display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Пуся против Муси</h1>
+<p>У каждого три сердца. Напиши реплику, чтобы атаковать. Когда увидишь чужую реплику, успей нажать пробел или кнопку блока.</p>
+<button id="enter">Создать комнату за Пусю</button>
+<section id="inviteBox" hidden>
+<label for="invite">Отправь девушке эту ссылку:</label>
+<input id="invite" readonly>
+<button id="copy">Скопировать приглашение</button>
+</section>
+<section id="game" hidden>
+<div id="score"></div>
+<h2 id="status"></h2>
+<p id="quote"></p>
+<form id="form" hidden>
+<input id="line" maxlength="120" autocomplete="off" placeholder="Твоя реплика" required>
+<button>Атаковать</button>
+</form>
+<button id="block" hidden>Блок · пробел</button>
+</section>
+<p id="notice" role="status"></p>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const givenRoom = new URLSearchParams(location.search).get("room");
+let room = givenRoom, token = "", me = -1, state, busy = false;
+let seen = -1, until = 0, blockTimer = 0;
+const names = ["Пуся", "Муся"];
+if (room) el("enter").textContent = "Войти за Мусю";
+
+async function api(path, data) {
+  const res = await fetch("/api/" + path, {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(data), cache:"no-store"
+  });
+  const result = await res.json();
+  if (!res.ok) throw Error(result.error || "Ошибка сервера");
+  return result;
+}
+
+function draw(s) {
+  state = s;
+  el("game").hidden = false;
+  el("score").textContent = names.map((n,i) => n + " " + "♥".repeat(s.hp[i]) +
+    "♡".repeat(3-s.hp[i])).join("     ·     ");
+  el("quote").textContent = s.quote;
+  const writing = s.phase === "write" && s.turn === me;
+  const defending = s.phase === "flight" && s.turn !== me;
+  const wasHidden = el("form").hidden;
+  el("form").hidden = !writing;
+  if (writing && wasHidden) el("line").focus();
+  el("block").hidden = !defending;
+  if (s.phase === "wait") el("status").textContent = "Ждём Мусю по приглашению";
+  if (s.phase === "write") el("status").textContent = s.note +
+    (writing ? " Твой ход." : " Соперник пишет реплику.");
+  if (s.phase === "flight") el("status").textContent =
+    defending ? "Блокируй!" : "Реплика отправлена!";
+  if (s.phase === "over") el("status").textContent = "Победа: " + names[s.turn] + "!";
+  if (defending && seen !== s.id) {
+    seen = s.id;
+    until = performance.now() + 1500;
+    clearTimeout(blockTimer);
+    blockTimer = setTimeout(() => defend(false), 1510);
+  }
+}
+
+async function poll() {
+  try {
+    const s = await api("state",{room,token});
+    if (!state || s.id >= state.id) draw(s);
+    el("notice").textContent = "";
+    if (s.phase === "over") return;
+  } catch (err) {
+    el("notice").textContent = err.message;
+    if (err.message === "Комнаты больше нет. Создайте новую.") return;
+  }
+  setTimeout(poll,600);
+}
+
+el("enter").onclick = async () => {
+  el("enter").disabled = true;
+  try {
+    const r = await api(givenRoom ? "join" : "create",{room});
+    room = r.room; token = r.token; me = r.me;
+    el("enter").hidden = true;
+    if (me === 0) {
+      const url = new URL(location.href);
+      url.searchParams.set("room",room);
+      el("invite").value = url.href;
+      el("inviteBox").hidden = false;
+    }
+    poll();
+  } catch (err) {
+    el("notice").textContent = err.message;
+    el("enter").disabled = false;
+  }
+};
+
+el("copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(el("invite").value);
+    el("copy").textContent = "Скопировано";
+  } catch {
+    el("invite").select();
+    el("notice").textContent = "Нажми Ctrl+C, чтобы скопировать ссылку.";
+  }
+};
+
+async function action(kind, extra) {
+  if (busy || !state) return false;
+  busy = true;
+  try {
+    const s = await api(kind,{room,token,id:state.id,...extra});
+    if (s.id >= state.id) draw(s);
+    return true;
+  } catch (err) {
+    el("notice").textContent = err.message;
+    return false;
+  } finally {
+    busy = false;
+  }
+}
+
+el("form").onsubmit = async e => {
+  e.preventDefault();
+  const text = el("line").value.trim();
+  if (text && await action("attack",{text})) el("line").value = "";
+};
+
+async function defend(pressed) {
+  if (!until || !state || state.phase !== "flight" || state.turn === me) return;
+  const blocked = pressed && performance.now() <= until;
+  until = 0;
+  clearTimeout(blockTimer);
+  if (!await action("defend",{blocked})) {
+    if (state.phase === "flight" && state.turn !== me) {
+      until = 1;
+      blockTimer = setTimeout(() => defend(false),600);
+    }
+  }
+}
+el("block").onclick = () => defend(true);
+document.addEventListener("keydown",e => {
+  if (e.code === "Space" && !el("block").hidden) {
+    e.preventDefault();
+    if (!e.repeat) defend(true);
+  }
+});
+</script>
+</body>
+</html>`;
+
+function fail(status, message) {
+  throw Object.assign(new Error(message), {status});
+}
+
+function snapshot(r) {
+  return {phase:r.phase, hp:r.hp, turn:r.turn, quote:r.quote, note:r.note, id:r.id};
+}
+
+const server = http.createServer(async (req,res) => {
+  const path = new URL(req.url,"http://localhost").pathname;
+  const json = (status,data) => {
+    res.writeHead(status,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"});
+    res.end(JSON.stringify(data));
+  };
+  try {
+    if (req.method === "GET" && path === "/") {
+      res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store"});
+      return res.end(page);
+    }
+    if (req.method !== "POST" || !path.startsWith("/api/")) return json(404,{error:"Не найдено"});
+    let body = "";
+    for await (const chunk of req) {
+      body += chunk;
+      if (body.length > 4096) fail(413,"Слишком длинный запрос");
+    }
+    let d;
+    try { d = JSON.parse(body); } catch { fail(400,"Неверный запрос"); }
+    if (!d || typeof d !== "object") fail(400,"Неверный запрос");
+
+    if (path === "/api/create") {
+      if (rooms.size >= 500) fail(503,"Все комнаты заняты. Попробуйте позже.");
+      const room = randomUUID(), token = randomBytes(24).toString("hex");
+      rooms.set(room,{tokens:[token,null],phase:"wait",hp:[3,3],turn:0,
+        quote:"",note:"Начинает Пуся.",id:0,active:Date.now()});
+      return json(200,{room,token,me:0});
+    }
+    const r = rooms.get(d.room);
+    if (!r) fail(404,"Комнаты больше нет. Создайте новую.");
+    if (path === "/api/join") {
+      if (r.tokens[1]) fail(409,"Место Муси уже занято. Для новой партии создайте новую комнату.");
+      const token = randomBytes(24).toString("hex");
+      r.tokens[1] = token;
+      r.phase = "write"; r.id++; r.active = Date.now();
+      return json(200,{room:d.room,token,me:1});
+    }
+    const me = typeof d.token === "string" ? r.tokens.indexOf(d.token) : -1;
+    if (me < 0) fail(403,"Нет доступа к комнате");
+    r.active = Date.now();
+    if (path === "/api/state") return json(200,snapshot(r));
+    if (d.id !== r.id) fail(409,"Ход уже изменился");
+    if (path === "/api/attack" && r.phase === "write" && r.turn === me) {
+      const text = typeof d.text === "string" ? d.text.trim().slice(0,120) : "";
+      if (!text) fail(400,"Напиши реплику");
+      r.quote = names[me]+": «"+text+"»";
+      r.phase = "flight";
+    } else if (path === "/api/defend" && r.phase === "flight" && r.turn !== me) {
+      if (d.blocked !== true) r.hp[me]--;
+      r.note = d.blocked === true ? "Блок!" : "Попадание!";
+      if (r.hp[me] === 0) r.phase = "over";
+      else { r.phase = "write"; r.turn = me; }
+    } else fail(409,"Сейчас это действие недоступно");
+    r.id++;
+    return json(200,snapshot(r));
+  } catch (err) {
+    return json(err.status || 500,{error:err.status ? err.message : "Ошибка сервера"});
+  }
+});
+
+server.listen(Number(process.env.PORT) || 3000,"0.0.0.0");
